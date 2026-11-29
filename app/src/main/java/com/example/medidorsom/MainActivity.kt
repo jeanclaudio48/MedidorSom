@@ -3,8 +3,10 @@ package com.example.medidorsom
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
+import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
@@ -24,24 +26,30 @@ import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.net.Uri
-import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.provider.Settings
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextUtils
+import android.text.style.ForegroundColorSpan
+import android.util.Rational
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
+import android.widget.Switch
 import android.widget.TextView
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.log10
 import kotlin.math.max
 import kotlin.math.min
@@ -49,7 +57,7 @@ import kotlin.math.roundToInt
 import kotlin.math.sqrt
 
 // ---------------------------------------------------------------------------
-// Cores (claro / escuro)
+// Cores (claro / escuro) e utilitários
 // ---------------------------------------------------------------------------
 class Palette(night: Boolean) {
     val bg = Color.parseColor(if (night) "#0F1317" else "#EDF1F4")
@@ -68,8 +76,20 @@ class Palette(night: Boolean) {
 
 fun withAlpha(c: Int, a: Int): Int = (c and 0x00FFFFFF) or (a shl 24)
 
+/** Mistura duas cores: t = peso de [a]; (1 - t) = peso de [b]. */
+fun mix(a: Int, b: Int, t: Float): Int {
+    val r = (Color.red(a) * t + Color.red(b) * (1f - t)).roundToInt()
+    val g = (Color.green(a) * t + Color.green(b) * (1f - t)).roundToInt()
+    val bl = (Color.blue(a) * t + Color.blue(b) * (1f - t)).roundToInt()
+    return Color.rgb(r, g, bl)
+}
+
 private fun fmt(v: Float): String =
     if (v <= -119f) "--" else String.format("%.1f", v).replace('-', '−')
+
+class Status(val title: String, val tip: String, val color: Int, val adj: String?, val adjLabel: String?)
+
+class Opened(val rec: AudioRecord, val label: String, val channels: Int)
 
 // ---------------------------------------------------------------------------
 // Logo do cabeçalho (mesmas barras do ícone do app)
@@ -160,6 +180,129 @@ class MeterView(c: Context, private val p: Palette) : View(c) {
 }
 
 // ---------------------------------------------------------------------------
+// Visão da mini-janela (imagem em imagem): desenhada toda em canvas.
+// Se a janela for bem larga e baixa, vira uma "barra fina".
+// ---------------------------------------------------------------------------
+class MiniView(c: Context, private val p: Palette) : View(c) {
+    var numberText = "--"
+    var adjText: String? = null
+    var statusText = ""
+    var color = p.muted
+    var alarm = false
+    var flashPhase = false
+    var flashEnabled = true
+    var rms = -120f
+    var peak = -120f
+
+    private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val light = Typeface.create("sans-serif-light", Typeface.NORMAL)
+    private val medium = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    private val bold = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    private val segs = 40
+    private val step = 60f / segs
+
+    private fun zone(d: Float): Int = when {
+        d < -18f -> p.low
+        d < -6f -> p.ok
+        d < -2f -> p.warn
+        else -> p.bad
+    }
+
+    private fun drawSegments(cv: Canvas, left: Float, top: Float, width: Float, height: Float) {
+        val gap = max(1.5f, height * 0.08f)
+        val segW = (width - gap * (segs - 1)) / segs
+        val r = min(segW / 2f, height * 0.12f)
+        paint.style = Paint.Style.FILL
+        for (i in 0 until segs) {
+            val mid = -60f + i * step + step / 2f
+            val x0 = left + i * (segW + gap)
+            paint.color = withAlpha(zone(mid), if (rms >= mid) 255 else 46)
+            cv.drawRoundRect(x0, top, x0 + segW, top + height, r, r, paint)
+        }
+        if (peak > -59f) {
+            val i = ((peak + 60f) / step).toInt().coerceIn(0, segs - 1)
+            val x0 = left + i * (segW + gap)
+            val ext = height * 0.12f
+            paint.color = p.ink
+            cv.drawRoundRect(x0, top - ext, x0 + segW, top + height + ext, r, r, paint)
+        }
+    }
+
+    override fun onDraw(cv: Canvas) {
+        val w = width.toFloat()
+        val h = height.toFloat()
+        val bg = if (alarm) {
+            val t = if (!flashEnabled) 0.42f else if (flashPhase) 0.58f else 0.14f
+            mix(p.bad, p.card, t)
+        } else mix(color, p.card, 0.14f)
+        cv.drawColor(bg)
+
+        val numColor = if (alarm) p.bad else p.ink
+        val slim = w >= 1.8f * h
+        paint.style = Paint.Style.FILL
+
+        if (slim) {
+            val pad = h * 0.14f
+            val ts = min(h * 0.50f, w * 0.15f)
+            paint.typeface = light
+            paint.textSize = ts
+            paint.textAlign = Paint.Align.LEFT
+            paint.color = numColor
+            val reserve = paint.measureText("−60,0")
+            cv.drawText(numberText, pad, h / 2f + ts * 0.35f, paint)
+
+            var rightEdge = w - pad
+            val adj = adjText
+            if (adj != null) {
+                paint.typeface = bold
+                paint.textSize = min(h * 0.32f, w * 0.09f)
+                paint.textAlign = Paint.Align.RIGHT
+                paint.color = if (alarm) p.ink else color
+                val aw = paint.measureText("+12 dB")
+                cv.drawText(adj, rightEdge, h / 2f + paint.textSize * 0.35f, paint)
+                rightEdge -= aw + pad
+            }
+            val left = pad + reserve + pad
+            val mw = rightEdge - left
+            if (mw > 20f) drawSegments(cv, left, h * 0.29f, mw, h * 0.42f)
+        } else {
+            val pad = w * 0.06f
+            val ts = min(h * 0.30f, w * 0.22f)
+            paint.typeface = light
+            paint.textSize = ts
+            paint.textAlign = Paint.Align.LEFT
+            paint.color = numColor
+            val baseline = pad + ts * 0.85f
+            cv.drawText(numberText, pad, baseline, paint)
+            val nw = paint.measureText(numberText)
+
+            paint.typeface = medium
+            paint.textSize = ts * 0.26f
+            paint.color = p.muted
+            cv.drawText("dBFS", pad + nw + pad * 0.3f, baseline, paint)
+
+            val adj = adjText
+            if (adj != null) {
+                paint.typeface = bold
+                paint.textSize = ts * 0.42f
+                paint.textAlign = Paint.Align.RIGHT
+                paint.color = if (alarm) p.ink else color
+                cv.drawText(adj, w - pad, baseline, paint)
+            }
+
+            paint.typeface = medium
+            paint.textSize = ts * 0.30f
+            paint.textAlign = Paint.Align.LEFT
+            paint.color = if (alarm) p.ink else color
+            cv.drawText(statusText, pad, baseline + ts * 0.50f, paint)
+
+            val mh = h * 0.18f
+            drawSegments(cv, pad, h - pad - mh, w - 2f * pad, mh)
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Gráfico dos últimos 30 segundos (20 pontos por segundo) com degradê
 // ---------------------------------------------------------------------------
 class HistoryView(c: Context, private val p: Palette) : View(c) {
@@ -209,12 +352,10 @@ class HistoryView(c: Context, private val p: Palette) : View(c) {
         val h = height.toFloat()
         fun y(d: Float): Float = h - ((d.coerceIn(-60f, 0f) + 60f) / 60f) * h
 
-        // faixa ideal (-18 a -6 dBFS)
         paint.style = Paint.Style.FILL
         paint.color = withAlpha(p.ok, 36)
         cv.drawRect(0f, y(-6f), w, y(-18f), paint)
 
-        // grade
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = dp(1f)
         paint.color = p.line
@@ -237,7 +378,6 @@ class HistoryView(c: Context, private val p: Palette) : View(c) {
             }
         }
 
-        // pico (linha fina)
         trace(peakA, path)
         paint.style = Paint.Style.STROKE
         paint.strokeWidth = dp(1f)
@@ -245,7 +385,6 @@ class HistoryView(c: Context, private val p: Palette) : View(c) {
         paint.color = withAlpha(p.ink, 110)
         cv.drawPath(path, paint)
 
-        // nível médio: área com degradê + linha
         trace(rmsA, path)
         area.set(path)
         area.lineTo(w, h)
@@ -289,12 +428,12 @@ class IconButton(c: Context, p: Palette, filled: Boolean) : LinearLayout(c) {
         val fg = if (filled) p.btnInk else p.ink
         icon.setColorFilter(fg)
         caption.setTextColor(fg)
-        caption.textSize = 16f
+        caption.textSize = 15f
         caption.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         val side = (22f * d).roundToInt()
         addView(icon, LayoutParams(side, side))
         addView(caption, LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
-            .apply { leftMargin = (8f * d).roundToInt() })
+            .apply { leftMargin = (6f * d).roundToInt() })
     }
 
     fun set(iconRes: Int, text: String) {
@@ -319,10 +458,17 @@ class MainActivity : Activity() {
         const val BANNER_ERROR = 3
     }
 
+    private val MATCH = ViewGroup.LayoutParams.MATCH_PARENT
+    private val WRAP = ViewGroup.LayoutParams.WRAP_CONTENT
+
     private lateinit var pal: Palette
     private lateinit var audioManager: AudioManager
     private val main = Handler(Looper.getMainLooper())
+    private val prefs: SharedPreferences by lazy { getSharedPreferences("medidor", Context.MODE_PRIVATE) }
 
+    private lateinit var fullUi: LinearLayout
+    private lateinit var mini: MiniView
+    private lateinit var heroCard: LinearLayout
     private lateinit var tvRms: TextView
     private lateinit var tvStatus: TextView
     private lateinit var tvTip: TextView
@@ -331,7 +477,14 @@ class MainActivity : Activity() {
     private lateinit var tvPeakHold: TextView
     private lateinit var tvPeakMax: TextView
     private lateinit var tvClips: TextView
+    private lateinit var tvLR: TextView
     private lateinit var tvMicName: TextView
+    private lateinit var tvCal: TextView
+    private lateinit var tvAdj: TextView
+    private lateinit var tvAdjLabel: TextView
+    private lateinit var adjBox: LinearLayout
+    private lateinit var tvHelpArrow: TextView
+    private lateinit var helpBody: LinearLayout
     private lateinit var meter: MeterView
     private lateinit var history: HistoryView
     private lateinit var btnToggle: IconButton
@@ -347,18 +500,48 @@ class MainActivity : Activity() {
     private var deadRetries = 0
     private var bannerMode = BANNER_NONE
     private var pillColor = 0
+    private var heroColor = 0
 
     private var devices: List<AudioDeviceInfo> = emptyList()
     private var deviceNames: List<String> = emptyList()
     private var selectedDeviceId = -1 // -1 = automático
 
+    // ajustes salvos
+    private var chanMode = 0 // 0 automático, 1 esquerdo, 2 direito
+    private var speedIdx = 1 // 0 rápido, 1 médio, 2 lento
+    private val taus = doubleArrayOf(125.0, 300.0, 1000.0)
+    private var calDb = 0f
+    private var flashEnabled = true
+    private var slimPip = false
+
+    // medições
+    private var msS0 = 0.0
+    private var msS1 = 0.0
+    private var lastChunkT = 0L
     private var rmsDisp = -120f
     private var peakHold = -120f
     private var peakHoldT = 0L
     private var peakMax = -120f
+    private var lastPkL = -120f
+    private var lastPkR = -120f
     private var clips = 0
     private var lastClipT = -100000L
     private var silent = false
+
+    // alerta de estouro e mini-janela
+    private var alarmActive = false
+    private var flashPhase = false
+    private var inPip = false
+    private var pipRequested = false
+
+    private val flashRunnable = object : Runnable {
+        override fun run() {
+            if (!alarmActive || !flashEnabled) return
+            flashPhase = !flashPhase
+            applyHeroBackground()
+            main.postDelayed(this, 300)
+        }
+    }
 
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
@@ -378,13 +561,18 @@ class MainActivity : Activity() {
         pal = Palette(night)
         audioManager = getSystemService(Context.AUDIO_SERVICE) as AudioManager
 
+        chanMode = prefs.getInt("chan", 0).coerceIn(0, 2)
+        speedIdx = prefs.getInt("speed", 1).coerceIn(0, 2)
+        calDb = prefs.getFloat("cal", 0f)
+        flashEnabled = prefs.getBoolean("flash", true)
+        slimPip = prefs.getBoolean("slimPip", false)
+
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = pal.bg
         window.navigationBarColor = pal.card
         if (!night) {
-            var flags = View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR
-            if (Build.VERSION.SDK_INT >= 26) flags = flags or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
-            window.decorView.systemUiVisibility = flags
+            window.decorView.systemUiVisibility =
+                View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
         }
 
         buildUi()
@@ -403,17 +591,35 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        // na mini-janela a tela fica "pausada", mas visível: a medição continua
+        if (pipRequested || inPip || isInPictureInPictureMode) return
+        stopCapture()
+        updateUi()
+    }
+
+    override fun onStop() {
+        super.onStop()
         stopCapture()
         updateUi()
     }
 
     override fun onDestroy() {
         super.onDestroy()
+        main.removeCallbacks(flashRunnable)
         try {
             audioManager.unregisterAudioDeviceCallback(deviceCallback)
         } catch (e: Exception) {
         }
         stopCapture()
+    }
+
+    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPip = isInPictureInPictureMode
+        pipRequested = false
+        fullUi.visibility = if (inPip) View.GONE else View.VISIBLE
+        mini.visibility = if (inPip) View.VISIBLE else View.GONE
+        mini.invalidate()
     }
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
@@ -425,6 +631,26 @@ class MainActivity : Activity() {
         } else {
             showBanner(BANNER_PERMISSION)
             updateUi()
+        }
+    }
+
+    // ------------------------------------------------------------ mini-janela
+    private fun enterMini() {
+        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
+            showBanner(BANNER_ERROR, "Este aparelho não oferece mini-janela (imagem em imagem).")
+            return
+        }
+        try {
+            val ratio = if (slimPip) Rational(239, 100) else Rational(4, 3)
+            pipRequested = true
+            val ok = enterPictureInPictureMode(PictureInPictureParams.Builder().setAspectRatio(ratio).build())
+            if (!ok) {
+                pipRequested = false
+                showBanner(BANNER_ERROR, "Não foi possível abrir a mini-janela. Verifique se “Imagem em imagem” está permitida para este app, nas configurações do Android.")
+            }
+        } catch (e: Exception) {
+            pipRequested = false
+            showBanner(BANNER_ERROR, "Não foi possível abrir a mini-janela. Verifique se “Imagem em imagem” está permitida para este app, nas configurações do Android.")
         }
     }
 
@@ -457,10 +683,9 @@ class MainActivity : Activity() {
     }
 
     // ---------------------------------------------------------------- captura
-    private fun openRecord(source: Int, size: Int): AudioRecord? {
+    private fun openRecord(source: Int, mask: Int, size: Int): AudioRecord? {
         return try {
-            val r = AudioRecord(source, SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
-                AudioFormat.ENCODING_PCM_16BIT, size)
+            val r = AudioRecord(source, SAMPLE_RATE, mask, AudioFormat.ENCODING_PCM_16BIT, size)
             if (r.state == AudioRecord.STATE_INITIALIZED) r else {
                 r.release()
                 null
@@ -470,38 +695,36 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun openBest(size: Int): Pair<AudioRecord, String>? {
+    private fun openBest(channels: Int): Opened? {
+        val mask = if (channels == 2) AudioFormat.CHANNEL_IN_STEREO else AudioFormat.CHANNEL_IN_MONO
+        val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, mask, AudioFormat.ENCODING_PCM_16BIT)
+        if (minBuf <= 0) return null
+        val frames = SAMPLE_RATE / 20
+        val size = max(minBuf, frames * 2 * channels * 4)
+
         val unprocessed =
             audioManager.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED) == "true"
         if (unprocessed) {
-            openRecord(MediaRecorder.AudioSource.UNPROCESSED, size)
-                ?.let { return Pair(it, "Sem processamento do sistema") }
+            openRecord(MediaRecorder.AudioSource.UNPROCESSED, mask, size)
+                ?.let { return Opened(it, "Sem processamento do sistema", channels) }
         }
-        openRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, size)
-            ?.let { return Pair(it, "Processamento mínimo (voz)") }
-        openRecord(MediaRecorder.AudioSource.MIC, size)
-            ?.let { return Pair(it, "Padrão do sistema (pode ter ganho automático)") }
+        openRecord(MediaRecorder.AudioSource.VOICE_RECOGNITION, mask, size)
+            ?.let { return Opened(it, "Processamento mínimo (voz)", channels) }
+        openRecord(MediaRecorder.AudioSource.MIC, mask, size)
+            ?.let { return Opened(it, "Padrão do sistema (pode ter ganho automático)", channels) }
         return null
     }
 
     private fun startCapture() {
         if (worker != null) return
-        val minBuf = AudioRecord.getMinBufferSize(SAMPLE_RATE, AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT)
-        if (minBuf <= 0) {
-            showBanner(BANNER_ERROR, "Este aparelho não suporta a captura de áudio necessária.")
-            updateUi()
-            return
-        }
-        val chunk = SAMPLE_RATE / 20 // blocos de 50 ms
-        val opened = openBest(max(minBuf, chunk * 2 * 4))
+        val opened = openBest(2) ?: openBest(1)
         if (opened == null) {
             showBanner(BANNER_ERROR,
                 "Não foi possível abrir o microfone. Feche apps que possam estar usando e toque em Iniciar.")
             updateUi()
             return
         }
-        val recorder = opened.first
+        val recorder = opened.rec
 
         if (selectedDeviceId != -1) {
             devices.firstOrNull { it.id == selectedDeviceId }?.let { recorder.setPreferredDevice(it) }
@@ -511,10 +734,20 @@ class MainActivity : Activity() {
         silent = false
         rmsDisp = -120f
         peakHold = -120f
-        tvSource.text = "Fonte: " + opened.second
+        msS0 = 0.0
+        msS1 = 0.0
+        lastChunkT = 0L
+        tvSource.text = "Fonte: " + opened.label + " · " + (if (opened.channels == 2) "2 canais" else "1 canal")
+
+        if (!prefs.getBoolean("helpSeen", false)) {
+            prefs.edit().putBoolean("helpSeen", true).apply()
+            setHelpOpen(false)
+        }
 
         val session = ++currentSession
-        val t = Thread { capture(recorder, session, chunk) }
+        val frames = SAMPLE_RATE / 20 // blocos de 50 ms
+        val channels = opened.channels
+        val t = Thread { capture(recorder, session, frames, channels) }
         worker = t
         t.start()
         updateUi()
@@ -545,8 +778,13 @@ class MainActivity : Activity() {
         if (v < 1.0) -120f else (20.0 * log10(v / 32768.0)).toFloat()
 
     // roda na thread de captura
-    private fun capture(rec: AudioRecord, session: Int, chunk: Int) {
-        val buf = ShortArray(chunk)
+    private fun capture(rec: AudioRecord, session: Int, frames: Int, channels: Int) {
+        val buf = ShortArray(frames * channels)
+        val sum = DoubleArray(2)
+        val sum2 = DoubleArray(2)
+        val mx = IntArray(2)
+        val mn = IntArray(2)
+        val raw = IntArray(2)
         var silentChunks = 0
         try {
             rec.startRecording()
@@ -572,24 +810,53 @@ class MainActivity : Activity() {
                         }
                         break
                     }
-                    if (n == 0) continue
+                    val fr = n / channels
+                    if (fr == 0) continue
 
-                    var sum = 0.0
-                    var pk = 0
-                    for (i in 0 until n) {
-                        val s = buf[i].toInt()
-                        sum += s.toDouble() * s
-                        val a = if (s < 0) -s else s
-                        if (a > pk) pk = a
+                    for (c in 0 until 2) {
+                        sum[c] = 0.0
+                        sum2[c] = 0.0
+                        mx[c] = -32768
+                        mn[c] = 32767
+                        raw[c] = 0
                     }
-                    val rmsDb = dbfs(sqrt(sum / n))
-                    val peakDb = dbfs(pk.toDouble())
-                    val clipped = pk >= 32600
-                    if (pk == 0) silentChunks++ else silentChunks = 0
+                    var i = 0
+                    while (i + channels <= n) {
+                        for (c in 0 until channels) {
+                            val s = buf[i + c].toInt()
+                            sum[c] += s.toDouble()
+                            sum2[c] += s.toDouble() * s
+                            if (s > mx[c]) mx[c] = s
+                            if (s < mn[c]) mn[c] = s
+                            val a = if (s < 0) -s else s
+                            if (a > raw[c]) raw[c] = a
+                        }
+                        i += channels
+                    }
+
+                    var ms0 = 0.0
+                    var ms1 = 0.0
+                    var pk0 = 0.0
+                    var pk1 = 0.0
+                    for (c in 0 until min(2, channels)) {
+                        val mean = sum[c] / fr
+                        val ms = max(0.0, sum2[c] / fr - mean * mean) // sem componente contínua (DC)
+                        val pk = max(0.0, max(mx[c] - mean, mean - mn[c]))
+                        if (c == 0) {
+                            ms0 = ms
+                            pk0 = pk
+                        } else {
+                            ms1 = ms
+                            pk1 = pk
+                        }
+                    }
+                    val raw0 = raw[0]
+                    val raw1 = if (channels > 1) raw[1] else 0
+                    if (max(raw0, raw1) == 0) silentChunks++ else silentChunks = 0
                     val isSilent = silentChunks >= 60 // 3 s de silêncio digital absoluto
 
                     main.post {
-                        if (session == currentSession) onSample(rmsDb, peakDb, clipped, isSilent)
+                        if (session == currentSession) onChunk(ms0, ms1, pk0, pk1, raw0, raw1, isSilent)
                     }
                 }
             }
@@ -666,23 +933,48 @@ class MainActivity : Activity() {
     }
 
     // ---------------------------------------------------------------- medições
-    private fun onSample(rmsDb: Float, peakDb: Float, clipped: Boolean, isSilent: Boolean) {
+    private fun onChunk(ms0: Double, ms1: Double, pk0: Double, pk1: Double, raw0: Int, raw1: Int, isSilent: Boolean) {
         val now = SystemClock.uptimeMillis()
-        rmsDisp = if (rmsDisp <= -119f) rmsDb
-        else rmsDisp + (rmsDb - rmsDisp) * (if (rmsDb > rmsDisp) 0.6f else 0.15f)
+        val dt = if (lastChunkT == 0L) 50.0 else (now - lastChunkT).toDouble().coerceIn(10.0, 500.0)
+        lastChunkT = now
+        val a = 1.0 - exp(-dt / taus[speedIdx])
+        msS0 += (ms0 - msS0) * a
+        msS1 += (ms1 - msS1) * a
 
-        if (peakDb >= peakHold) {
-            peakHold = peakDb
+        val off = calDb
+        fun lv(v: Double): Float {
+            val d = dbfs(v)
+            return if (d <= -119f) -120f else d + off
+        }
+        val rms0 = lv(sqrt(msS0))
+        val rms1 = lv(sqrt(msS1))
+        val p0 = lv(pk0)
+        val p1 = lv(pk1)
+        lastPkL = p0
+        lastPkR = p1
+
+        val idx = when (chanMode) {
+            1 -> 0
+            2 -> 1
+            else -> if (p0 >= p1) 0 else 1
+        }
+        val rmsSel = if (chanMode == 0) max(rms0, rms1) else if (idx == 0) rms0 else rms1
+        val pkSel = if (chanMode == 0) max(p0, p1) else if (idx == 0) p0 else p1
+        val rawSel = if (chanMode == 0) max(raw0, raw1) else if (idx == 0) raw0 else raw1
+
+        rmsDisp = rmsSel
+        if (pkSel >= peakHold) {
+            peakHold = pkSel
             peakHoldT = now
         } else if (now - peakHoldT > 1500) {
-            peakHold = max(peakDb, peakHold - 0.8f)
+            peakHold = max(pkSel, peakHold - 0.8f)
         }
-        if (peakDb > peakMax) peakMax = peakDb
-        if (clipped) {
+        if (pkSel > peakMax) peakMax = pkSel
+        if (rawSel >= 32600) {
             if (now - lastClipT > 300) clips++
             lastClipT = now
         }
-        history.push(rmsDb, peakDb)
+        history.push(rmsSel, pkSel)
 
         if (isSilent != silent) {
             silent = isSilent
@@ -691,22 +983,24 @@ class MainActivity : Activity() {
         render(now)
     }
 
-    private fun computeStatus(now: Long): Triple<String, String, Int> {
+    private fun computeStatus(now: Long): Status {
         val recent = history.recentPeak(60) // últimos 3 s
         if (now - lastClipT < 3000) {
-            return Triple("Clipping: o sinal estourou",
-                "Reduza o ganho ou o volume de entrada em pelo menos 6 dB.", pal.bad)
+            return Status("Clipping: o sinal estourou",
+                "Reduza o ganho ou o volume de entrada em pelo menos 6 dB.", pal.bad, "−6 dB", "reduza o ganho")
         }
         if (recent < -55f) {
-            return Triple("Sem sinal", "Fale ou toque o som que você quer medir.", pal.muted)
+            return Status("Sem sinal", "Fale ou toque o som que você quer medir.", pal.muted, null, null)
         }
         val diff = (TARGET_DB - recent).roundToInt()
         return when {
-            recent > -6f -> Triple("Alto demais",
-                "Reduza cerca de ${abs(diff)} dB para ter margem contra distorção.", pal.warn)
-            recent >= -18f -> Triple("Nível bom", "Mantenha o ajuste atual.", pal.ok)
-            else -> Triple("Baixo",
-                "Aumente cerca de $diff dB no ganho ou no volume de entrada.", pal.low)
+            recent > -6f -> Status("Alto demais",
+                "Reduza cerca de ${abs(diff)} dB para ter margem contra distorção.",
+                pal.warn, "−${abs(diff)} dB", "reduza o ganho")
+            recent >= -18f -> Status("Nível bom", "Mantenha o ajuste atual.", pal.ok, "OK", "mantenha como está")
+            else -> Status("Baixo",
+                "Aumente cerca de $diff dB no ganho ou no volume de entrada.",
+                pal.low, "+$diff dB", "aumente o ganho")
         }
     }
 
@@ -717,19 +1011,77 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun applyHeroBackground() {
+        val bg1: Int
+        val bg2: Int
+        val stroke: Int
+        if (alarmActive) {
+            val t = if (!flashEnabled) 0.42f else if (flashPhase) 0.58f else 0.14f
+            bg1 = mix(pal.bad, pal.card, t)
+            bg2 = bg1
+            stroke = pal.bad
+        } else {
+            bg1 = mix(heroColor, pal.card, 0.13f)
+            bg2 = pal.card
+            stroke = mix(heroColor, pal.line, 0.42f)
+        }
+        heroCard.background = GradientDrawable(GradientDrawable.Orientation.TOP_BOTTOM, intArrayOf(bg1, bg2)).apply {
+            cornerRadius = dp(24).toFloat()
+            setStroke(dp(1), stroke)
+        }
+        mini.alarm = alarmActive
+        mini.flashPhase = flashPhase
+        mini.flashEnabled = flashEnabled
+        mini.color = heroColor
+        mini.invalidate()
+    }
+
+    private fun setAlarm(active: Boolean) {
+        if (active == alarmActive) return
+        alarmActive = active
+        flashPhase = true
+        main.removeCallbacks(flashRunnable)
+        applyHeroBackground()
+        if (active && flashEnabled) main.postDelayed(flashRunnable, 300)
+    }
+
+    private fun applyStatus(s: Status, running: Boolean) {
+        tvStatus.text = s.title
+        tvStatus.setTextColor(s.color)
+        setPill(s.color)
+        tvTip.text = s.tip
+        if (s.adj != null) {
+            adjBox.visibility = View.VISIBLE
+            tvAdj.text = s.adj
+            tvAdj.setTextColor(s.color)
+            tvAdjLabel.text = s.adjLabel ?: ""
+        } else {
+            adjBox.visibility = View.GONE
+        }
+        if (s.color != heroColor) {
+            heroColor = s.color
+            applyHeroBackground()
+        }
+        setAlarm(running && s.color == pal.bad)
+        mini.statusText = s.title
+        mini.adjText = s.adj
+        mini.color = s.color
+    }
+
     private fun render(now: Long) {
-        val (status, tip, color) = computeStatus(now)
         tvRms.text = fmt(rmsDisp)
         tvPeakHold.text = fmt(peakHold)
         tvPeakMax.text = fmt(peakMax)
         tvClips.text = clips.toString()
-        tvStatus.text = status
-        tvStatus.setTextColor(color)
-        setPill(color)
-        tvTip.text = tip
+        tvLR.text = fmt(lastPkL) + " / " + fmt(lastPkR)
         meter.rms = rmsDisp
         meter.peak = peakHold
         meter.invalidate()
+        applyStatus(computeStatus(now), true)
+        mini.numberText = fmt(rmsDisp)
+        mini.rms = rmsDisp
+        mini.peak = peakHold
+        mini.invalidate()
     }
 
     private fun resetPeaks() {
@@ -737,10 +1089,13 @@ class MainActivity : Activity() {
         peakHold = -120f
         clips = 0
         lastClipT = -100000L
+        lastPkL = -120f
+        lastPkR = -120f
         history.clear()
         tvPeakMax.text = "--"
         tvPeakHold.text = "--"
         tvClips.text = "0"
+        tvLR.text = "-- / --"
     }
 
     private fun updateChip() {
@@ -764,25 +1119,30 @@ class MainActivity : Activity() {
             peakHold = -120f
             tvRms.text = "--"
             tvPeakHold.text = "--"
-            tvStatus.setTextColor(pal.muted)
-            setPill(pal.muted)
+            val title: String
+            val tip: String
             when {
                 bannerMode == BANNER_PERMISSION -> {
-                    tvStatus.text = "Sem permissão"
-                    tvTip.text = "Permita o uso do microfone para começar."
+                    title = "Sem permissão"
+                    tip = "Permita o uso do microfone para começar."
                 }
                 userPaused -> {
-                    tvStatus.text = "Pausado"
-                    tvTip.text = "Toque em Iniciar para voltar a medir."
+                    title = "Pausado"
+                    tip = "Toque em Iniciar para voltar a medir."
                 }
                 else -> {
-                    tvStatus.text = "Parado"
-                    tvTip.text = "Toque em Iniciar para medir o microfone."
+                    title = "Parado"
+                    tip = "Toque em Iniciar para medir o microfone."
                 }
             }
+            applyStatus(Status(title, tip, pal.muted, null, null), false)
             meter.rms = -120f
             meter.peak = -120f
             meter.invalidate()
+            mini.numberText = "--"
+            mini.rms = -120f
+            mini.peak = -120f
+            mini.invalidate()
         }
         updateChip()
     }
@@ -863,11 +1223,70 @@ class MainActivity : Activity() {
         return Pair(tile, value)
     }
 
-    private fun buildUi() {
-        val match = ViewGroup.LayoutParams.MATCH_PARENT
-        val wrap = ViewGroup.LayoutParams.WRAP_CONTENT
+    private fun segmented(options: List<String>, initial: Int, onChange: (Int) -> Unit): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            background = rounded(pal.tile, 14)
+            setPadding(dp(3), dp(3), dp(3), dp(3))
+        }
+        val items = ArrayList<TextView>()
+        fun paintAll(sel: Int) {
+            items.forEachIndexed { i, tv ->
+                tv.setTextColor(if (i == sel) pal.btnInk else pal.ink)
+                tv.background = if (i == sel) rounded(pal.btn, 11) else null
+            }
+        }
+        options.forEachIndexed { i, name ->
+            val tv = label(name, 13f, pal.ink, "sans-serif-medium").apply {
+                gravity = Gravity.CENTER
+                setPadding(dp(6), dp(10), dp(6), dp(10))
+                isClickable = true
+                setOnClickListener {
+                    paintAll(i)
+                    onChange(i)
+                }
+            }
+            items.add(tv)
+            row.addView(tv, LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        }
+        paintAll(initial)
+        return row
+    }
 
-        val outer = LinearLayout(this).apply {
+    private fun switchRow(t: String, checked: Boolean, onChange: (Boolean) -> Unit): Switch =
+        Switch(this).apply {
+            text = t
+            textSize = 14f
+            setTextColor(pal.ink)
+            isChecked = checked
+            setPadding(0, dp(8), 0, dp(8))
+            setOnCheckedChangeListener { _, b -> onChange(b) }
+        }
+
+    private fun stepRow(n: Int, t: String): LinearLayout {
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val badge = label(n.toString(), 13f, pal.btnInk, "sans-serif-medium").apply {
+            gravity = Gravity.CENTER
+            background = rounded(pal.btn, 14)
+        }
+        row.addView(badge, LinearLayout.LayoutParams(dp(28), dp(28)))
+        row.addView(label(t, 14f, pal.ink).apply { setPadding(dp(12), dp(3), 0, 0) },
+            LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f))
+        return row
+    }
+
+    private fun updateCalText() {
+        tvCal.text = String.format("%+.1f dB", calDb).replace('-', '−')
+    }
+
+    private fun setHelpOpen(open: Boolean) {
+        helpBody.visibility = if (open) View.VISIBLE else View.GONE
+        tvHelpArrow.text = if (open) "▴" else "▾"
+    }
+
+    private fun buildUi() {
+        val root = FrameLayout(this)
+        fullUi = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(pal.bg)
         }
@@ -876,7 +1295,7 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(16), dp(16), dp(20))
         }
-        scroll.addView(col, ViewGroup.LayoutParams(match, wrap))
+        scroll.addView(col, ViewGroup.LayoutParams(MATCH, WRAP))
 
         // cabeçalho: logo + título + chip de estado
         val header = LinearLayout(this).apply {
@@ -891,12 +1310,12 @@ class MainActivity : Activity() {
         titles.addView(label("Medidor de som", 22f, pal.ink, "sans-serif-medium"))
         tvSource = label("Fonte: aguardando", 12f, pal.muted)
         titles.addView(tvSource)
-        header.addView(titles, LinearLayout.LayoutParams(0, wrap, 1f))
+        header.addView(titles, LinearLayout.LayoutParams(0, WRAP, 1f))
         tvChip = label("", 12f, pal.muted, "sans-serif-medium").apply {
             setPadding(dp(12), dp(6), dp(12), dp(6))
         }
         header.addView(tvChip)
-        col.addView(header, lp(match, wrap))
+        col.addView(header, lp(MATCH, WRAP))
 
         // aviso (permissão, silêncio, erro)
         banner = LinearLayout(this).apply {
@@ -918,52 +1337,96 @@ class MainActivity : Activity() {
             }
         }
         banner.addView(tvBanner)
-        banner.addView(btnBanner, lp(match, dp(46), 10))
-        col.addView(banner, lp(match, wrap, 14))
+        banner.addView(btnBanner, lp(MATCH, dp(46), 10))
+        col.addView(banner, lp(MATCH, WRAP, 14))
 
-        // cartão principal
-        val cardMain = card()
-        val row = LinearLayout(this).apply {
+        // painel principal: muda de cor conforme o nível
+        heroCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(18), dp(20), dp(18))
+        }
+        val numberRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.BOTTOM
         }
-        tvRms = label("--", 72f, pal.ink, "sans-serif-light")
+        tvRms = label("--", 68f, pal.ink, "sans-serif-light")
         val unit = label("dBFS", 16f, pal.muted).apply { setPadding(dp(8), 0, 0, dp(14)) }
-        row.addView(tvRms)
-        row.addView(unit)
-        cardMain.addView(row)
-        cardMain.addView(label("Nível médio (RMS)", 13f, pal.muted))
+        numberRow.addView(tvRms)
+        numberRow.addView(unit)
+        heroCard.addView(numberRow)
+        heroCard.addView(label("Nível médio (RMS)", 13f, pal.muted))
+
+        val statusRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
         tvStatus = label("", 17f, pal.ink, "sans-serif-medium").apply {
             setPadding(dp(14), dp(7), dp(14), dp(7))
         }
-        cardMain.addView(tvStatus, lp(wrap, wrap, 14))
-        tvTip = label("", 15f, pal.muted).apply { minLines = 2 }
-        cardMain.addView(tvTip, lp(match, wrap, 8))
-        meter = MeterView(this, pal)
-        cardMain.addView(meter, lp(match, dp(64), 12))
-        col.addView(cardMain, lp(match, wrap, 16))
+        statusRow.addView(tvStatus)
+        statusRow.addView(View(this), LinearLayout.LayoutParams(0, 1, 1f))
+        adjBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.END
+            visibility = View.GONE
+        }
+        tvAdj = label("", 28f, pal.ink, "sans-serif-medium")
+        tvAdjLabel = label("", 12f, pal.muted).apply { gravity = Gravity.END }
+        adjBox.addView(tvAdj)
+        adjBox.addView(tvAdjLabel)
+        statusRow.addView(adjBox)
+        heroCard.addView(statusRow, lp(MATCH, WRAP, 14))
 
-        // estatísticas em três blocos
-        val statsRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        tvTip = label("", 15f, pal.muted).apply { minLines = 2 }
+        heroCard.addView(tvTip, lp(MATCH, WRAP, 8))
+        meter = MeterView(this, pal)
+        heroCard.addView(meter, lp(MATCH, dp(64), 12))
+
+        val zones = SpannableStringBuilder()
+        fun zoneItem(color: Int, name: String) {
+            val start = zones.length
+            zones.append("■ ")
+            zones.setSpan(ForegroundColorSpan(color), start, start + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+            zones.append(name)
+        }
+        zoneItem(pal.low, "Baixo   ")
+        zoneItem(pal.ok, "Ideal (−18 a −6)   ")
+        zoneItem(pal.warn, "Alto   ")
+        zoneItem(pal.bad, "Estouro")
+        heroCard.addView(TextView(this).apply {
+            text = zones
+            textSize = 12f
+            setTextColor(pal.muted)
+        }, lp(MATCH, WRAP, 4))
+        col.addView(heroCard, lp(MATCH, WRAP, 16))
+
+        // estatísticas
         val s1 = statTile("Pico recente (dBFS)")
         val s2 = statTile("Pico máximo (dBFS)")
         val s3 = statTile("Estouros")
+        val s4 = statTile("Pico E / D (dBFS)")
         tvPeakHold = s1.second
         tvPeakMax = s2.second
         tvClips = s3.second
+        tvLR = s4.second
         tvClips.text = "0"
-        statsRow.addView(s1.first, lp(0, wrap, 0, 1f))
-        statsRow.addView(s2.first, lp(0, wrap, 0, 1f).apply { leftMargin = dp(8); rightMargin = dp(8) })
-        statsRow.addView(s3.first, lp(0, wrap, 0, 1f))
-        col.addView(statsRow, lp(match, wrap, 12))
+        tvLR.text = "-- / --"
+        val statsRow1 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        statsRow1.addView(s1.first, lp(0, WRAP, 0, 1f))
+        statsRow1.addView(s2.first, lp(0, WRAP, 0, 1f).apply { leftMargin = dp(8) })
+        val statsRow2 = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        statsRow2.addView(s3.first, lp(0, WRAP, 0, 1f))
+        statsRow2.addView(s4.first, lp(0, WRAP, 0, 1f).apply { leftMargin = dp(8) })
+        col.addView(statsRow1, lp(MATCH, WRAP, 12))
+        col.addView(statsRow2, lp(MATCH, WRAP, 8))
 
         // gráfico
         val cardHist = card()
         cardHist.addView(label("Últimos 30 segundos", 15f, pal.ink, "sans-serif-medium"))
         history = HistoryView(this, pal)
-        cardHist.addView(history, lp(match, dp(150), 10))
-        cardHist.addView(label("Faixa verde: pico ideal da voz (−18 a −6 dBFS).", 12f, pal.muted), lp(match, wrap, 8))
-        col.addView(cardHist, lp(match, wrap, 12))
+        cardHist.addView(history, lp(MATCH, dp(150), 10))
+        cardHist.addView(label("Faixa verde: pico ideal da voz (−18 a −6 dBFS).", 12f, pal.muted), lp(MATCH, WRAP, 8))
+        col.addView(cardHist, lp(MATCH, WRAP, 12))
 
         // seleção de microfone
         val micTile = LinearLayout(this).apply {
@@ -991,13 +1454,100 @@ class MainActivity : Activity() {
             ellipsize = TextUtils.TruncateAt.END
         }
         micTexts.addView(tvMicName)
-        micTile.addView(micTexts, LinearLayout.LayoutParams(0, wrap, 1f))
+        micTile.addView(micTexts, LinearLayout.LayoutParams(0, WRAP, 1f))
         micTile.addView(label("›", 26f, pal.muted))
-        col.addView(micTile, lp(match, wrap, 12))
+        col.addView(micTile, lp(MATCH, WRAP, 12))
+
+        // ajustes de medição
+        val cardSet = card()
+        cardSet.addView(label("Ajustes de medição", 15f, pal.ink, "sans-serif-medium"))
+        cardSet.addView(label("Canal medido", 12f, pal.muted), lp(MATCH, WRAP, 12))
+        cardSet.addView(segmented(listOf("Automático", "Esquerdo", "Direito"), chanMode) {
+            chanMode = it
+            prefs.edit().putInt("chan", it).apply()
+        }, lp(MATCH, WRAP, 4))
+        cardSet.addView(label("Velocidade do medidor", 12f, pal.muted), lp(MATCH, WRAP, 12))
+        cardSet.addView(segmented(listOf("Rápido", "Médio", "Lento"), speedIdx) {
+            speedIdx = it
+            prefs.edit().putInt("speed", it).apply()
+        }, lp(MATCH, WRAP, 4))
+        cardSet.addView(label("Calibração (soma um valor fixo à leitura)", 12f, pal.muted), lp(MATCH, WRAP, 12))
+
+        tvCal = label("", 16f, pal.ink, "sans-serif-medium").apply { gravity = Gravity.CENTER }
+        fun stepBtn(t: String, delta: Float): TextView =
+            label(t, 20f, pal.ink, "sans-serif-medium").apply {
+                gravity = Gravity.CENTER
+                background = rounded(pal.tile, 12)
+                isClickable = true
+                setOnClickListener {
+                    calDb = (((calDb + delta) * 2f).roundToInt() / 2f).coerceIn(-30f, 30f)
+                    prefs.edit().putFloat("cal", calDb).apply()
+                    updateCalText()
+                }
+            }
+        val calRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        calRow.addView(stepBtn("−", -0.5f), LinearLayout.LayoutParams(dp(56), dp(44)))
+        calRow.addView(tvCal, LinearLayout.LayoutParams(0, WRAP, 1f))
+        calRow.addView(stepBtn("+", 0.5f), LinearLayout.LayoutParams(dp(56), dp(44)))
+        cardSet.addView(calRow, lp(MATCH, WRAP, 4))
+        updateCalText()
+
+        cardSet.addView(switchRow("Piscar a tela ao estourar (sem som)", flashEnabled) {
+            flashEnabled = it
+            prefs.edit().putBoolean("flash", it).apply()
+            main.removeCallbacks(flashRunnable)
+            if (alarmActive && it) main.postDelayed(flashRunnable, 300)
+            applyHeroBackground()
+        }, lp(MATCH, WRAP, 10))
+        cardSet.addView(switchRow("Mini-janela em barra fina", slimPip) {
+            slimPip = it
+            prefs.edit().putBoolean("slimPip", it).apply()
+        }, lp(MATCH, WRAP, 0))
+        col.addView(cardSet, lp(MATCH, WRAP, 12))
+
+        // ajuda: como ligar e usar
+        val cardHelp = card()
+        val helpHeader = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            isFocusable = true
+        }
+        helpHeader.addView(label("Como ligar e usar", 15f, pal.ink, "sans-serif-medium"),
+            LinearLayout.LayoutParams(0, WRAP, 1f))
+        tvHelpArrow = label("▾", 16f, pal.muted)
+        helpHeader.addView(tvHelpArrow)
+        cardHelp.addView(helpHeader)
+        helpBody = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        helpBody.addView(stepRow(1,
+            "Ligue a mesa ao celular: saída TAPE OUT (RCA) com uma interface USB no conector USB-C, ou um cabo de linha com atenuador para o P2. Comece com os faders do MAIN MIX baixos."),
+            lp(MATCH, WRAP, 12))
+        helpBody.addView(stepRow(2,
+            "Escolha a entrada de áudio (Microfone USB, se usar interface) e toque em Iniciar. Permita o microfone."),
+            lp(MATCH, WRAP, 10))
+        helpBody.addView(stepRow(3,
+            "Mande som por um canal só, com o PAN no centro, e suba o GAIN aos poucos até a barra chegar à zona verde."),
+            lp(MATCH, WRAP, 10))
+        helpBody.addView(stepRow(4,
+            "Siga o ajuste sugerido: o número grande mostra quantos dB subir ou descer. Use a Mini-janela para manter o medidor à vista."),
+            lp(MATCH, WRAP, 10))
+        helpBody.addView(label(
+            "Nunca ligue a saída PHONES nem entradas com +48 V ligado ao celular. Se a barra encostar no máximo com tudo baixo, o cabo não atenua o suficiente: pare e use uma interface USB.",
+            13f, pal.ink).apply {
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+            background = rounded(withAlpha(pal.warn, 40), 12, withAlpha(pal.warn, 120))
+        }, lp(MATCH, WRAP, 14))
+        cardHelp.addView(helpBody)
+        helpHeader.setOnClickListener { setHelpOpen(helpBody.visibility != View.VISIBLE) }
+        setHelpOpen(!prefs.getBoolean("helpSeen", false))
+        col.addView(cardHelp, lp(MATCH, WRAP, 12))
 
         col.addView(label(
             "dBFS mostra quanto do limite digital está em uso (0 é o máximo). Não é dB SPL. Nada é gravado nem enviado.",
-            12f, pal.muted), lp(match, wrap, 14))
+            12f, pal.muted), lp(MATCH, WRAP, 14))
 
         // barra inferior com os controles principais
         val bar = LinearLayout(this).apply {
@@ -1020,15 +1570,27 @@ class MainActivity : Activity() {
                 }
             }
         }
+        val btnMini = IconButton(this, pal, false).apply {
+            set(R.drawable.ic_pip, "Mini")
+            setOnClickListener { enterMini() }
+        }
         val btnReset = IconButton(this, pal, false).apply {
             set(R.drawable.ic_reset, "Zerar")
             setOnClickListener { resetPeaks() }
         }
         bar.addView(btnToggle, lp(0, dp(56), 0, 2f))
-        bar.addView(btnReset, lp(0, dp(56), 0, 1f).apply { leftMargin = dp(10) })
+        bar.addView(btnMini, lp(0, dp(56), 0, 1.3f).apply { leftMargin = dp(8) })
+        bar.addView(btnReset, lp(0, dp(56), 0, 1.3f).apply { leftMargin = dp(8) })
 
-        outer.addView(scroll, LinearLayout.LayoutParams(match, 0, 1f))
-        outer.addView(bar, LinearLayout.LayoutParams(match, wrap))
-        setContentView(outer)
+        fullUi.addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
+        fullUi.addView(bar, LinearLayout.LayoutParams(MATCH, WRAP))
+
+        mini = MiniView(this, pal).apply { visibility = View.GONE }
+        root.addView(fullUi, FrameLayout.LayoutParams(MATCH, MATCH))
+        root.addView(mini, FrameLayout.LayoutParams(MATCH, MATCH))
+        setContentView(root)
+
+        heroColor = pal.muted
+        applyHeroBackground()
     }
 }
