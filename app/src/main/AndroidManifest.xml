@@ -11,8 +11,6 @@
         <activity
             android:name=".MainActivity"
             android:exported="true"
-            android:resizeableActivity="true"
-            android:supportsPictureInPicture="true"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
