@@ -493,8 +493,8 @@ class IconButton(c: Context, p: Palette, filled: Boolean) : LinearLayout(c) {
         caption.textSize = 15f
         caption.typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
         val side = (22f * d).roundToInt()
-        addView(icon, LayoutParams(side, side))
-        addView(caption, LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+        addView(icon, LinearLayout.LayoutParams(side, side))
+        addView(caption, LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT)
             .apply { leftMargin = (6f * d).roundToInt() })
     }
 
