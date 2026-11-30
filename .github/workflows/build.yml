@@ -19,18 +19,34 @@ jobs:
         with:
           gradle-version: 8.7
 
+      - name: Conferir arquivos do projeto
+        run: |
+          echo "Recursos (drawable):"
+          ls app/src/main/res/drawable
+          echo "Arquivos Kotlin:"
+          ls app/src/main/java/com/example/medidorsom
+
       - name: Compilar APK debug
-        run: gradle assembleDebug --stacktrace
+        run: |
+          set -o pipefail
+          gradle assembleDebug --console=plain 2>&1 | tee build.log
 
       - uses: actions/upload-artifact@v4
         with:
           name: MedidorSom-apk
           path: app/build/outputs/apk/debug/app-debug.apk
 
-      - name: Guardar relatório em caso de falha
+      - name: Resumo dos erros
+        if: failure()
+        run: |
+          echo "=============== RESUMO DOS ERROS ==============="
+          grep -nE "^e: |error:|What went wrong|Execution failed for task|Unresolved reference|Could not resolve|AAPT" build.log | head -40 || true
+          echo "================================================"
+
+      - name: Guardar log completo em caso de falha
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: relatorio-de-erro
-          path: app/build/reports
+          name: log-do-build
+          path: build.log
           if-no-files-found: ignore
