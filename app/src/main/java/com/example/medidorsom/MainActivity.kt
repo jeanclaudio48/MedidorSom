@@ -645,7 +645,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (panelMode) setImmersive(true)
+        if (panelMode) setFullscreenBars(true)
         refreshDevices()
         deadRetries = 0
         if (waitingPermission) return
@@ -680,7 +680,7 @@ class MainActivity : Activity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && panelMode) setImmersive(true)
+        if (hasFocus && panelMode) setFullscreenBars(true)
     }
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
@@ -696,7 +696,7 @@ class MainActivity : Activity() {
     }
 
     // ------------------------------------------------------------ tela cheia
-    private fun setImmersive(on: Boolean) {
+    private fun setFullscreenBars(on: Boolean) {
         window.decorView.systemUiVisibility = if (on) {
             View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
                 View.SYSTEM_UI_FLAG_FULLSCREEN or
@@ -714,7 +714,7 @@ class MainActivity : Activity() {
         btnClose.visibility = View.VISIBLE
         // permite girar a tela mesmo com a rotação automática desligada no Android
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
-        setImmersive(true)
+        setFullscreenBars(true)
         if (worker == null && !waitingPermission) {
             userPaused = false
             deadRetries = 0
@@ -730,7 +730,7 @@ class MainActivity : Activity() {
         btnClose.visibility = View.GONE
         fullUi.visibility = View.VISIBLE
         requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
-        setImmersive(false)
+        setFullscreenBars(false)
     }
 
     // ------------------------------------------------------------ permissão
