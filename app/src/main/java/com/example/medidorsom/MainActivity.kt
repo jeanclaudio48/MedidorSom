@@ -3,10 +3,10 @@ package com.example.medidorsom
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
-import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
 import android.content.SharedPreferences
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
@@ -35,7 +35,6 @@ import android.text.SpannableStringBuilder
 import android.text.Spanned
 import android.text.TextUtils
 import android.text.style.ForegroundColorSpan
-import android.util.Rational
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -48,6 +47,7 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
+import android.widget.Toast
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.log10
@@ -180,12 +180,13 @@ class MeterView(c: Context, private val p: Palette) : View(c) {
 }
 
 // ---------------------------------------------------------------------------
-// Visão da mini-janela (imagem em imagem): desenhada toda em canvas.
-// Se a janela for bem larga e baixa, vira uma "barra fina".
+// Painel em tela cheia: número gigante, ajuste sugerido e medidor,
+// organizados para o retrato (vertical) e para a paisagem (horizontal).
 // ---------------------------------------------------------------------------
-class MiniView(c: Context, private val p: Palette) : View(c) {
+class PanelView(c: Context, private val p: Palette) : View(c) {
     var numberText = "--"
     var adjText: String? = null
+    var adjLabel = ""
     var statusText = ""
     var color = p.muted
     var alarm = false
@@ -195,11 +196,13 @@ class MiniView(c: Context, private val p: Palette) : View(c) {
     var peak = -120f
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
-    private val light = Typeface.create("sans-serif-light", Typeface.NORMAL)
     private val medium = Typeface.create("sans-serif-medium", Typeface.NORMAL)
+    private val regular = Typeface.create("sans-serif", Typeface.NORMAL)
     private val bold = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     private val segs = 40
     private val step = 60f / segs
+
+    private fun dp(v: Float) = v * resources.displayMetrics.density
 
     private fun zone(d: Float): Int = when {
         d < -18f -> p.low
@@ -208,10 +211,29 @@ class MiniView(c: Context, private val p: Palette) : View(c) {
         else -> p.bad
     }
 
-    private fun drawSegments(cv: Canvas, left: Float, top: Float, width: Float, height: Float) {
-        val gap = max(1.5f, height * 0.08f)
+    /** Maior tamanho de texto (até [maxSize]) em que [s] cabe em [maxWidth]. */
+    private fun fitSize(s: String, tf: Typeface, maxWidth: Float, maxSize: Float): Float {
+        paint.typeface = tf
+        paint.textSize = 100f
+        val wd = paint.measureText(s)
+        return if (wd <= 0f) maxSize else min(maxSize, 100f * maxWidth / wd)
+    }
+
+    private fun drawLabel(cv: Canvas, s: String, x: Float, y: Float, size: Float, col: Int, tf: Typeface, align: Paint.Align) {
+        paint.style = Paint.Style.FILL
+        paint.typeface = tf
+        paint.textSize = size
+        paint.textAlign = align
+        paint.color = col
+        cv.drawText(s, x, y, paint)
+    }
+
+    private fun peakIndex(): Int = ((peak + 60f) / step).toInt().coerceIn(0, segs - 1)
+
+    private fun drawSegmentsH(cv: Canvas, left: Float, top: Float, width: Float, height: Float) {
+        val gap = max(2f, width / segs * 0.1f)
         val segW = (width - gap * (segs - 1)) / segs
-        val r = min(segW / 2f, height * 0.12f)
+        val r = min(segW / 2f, height * 0.15f)
         paint.style = Paint.Style.FILL
         for (i in 0 until segs) {
             val mid = -60f + i * step + step / 2f
@@ -220,11 +242,30 @@ class MiniView(c: Context, private val p: Palette) : View(c) {
             cv.drawRoundRect(x0, top, x0 + segW, top + height, r, r, paint)
         }
         if (peak > -59f) {
-            val i = ((peak + 60f) / step).toInt().coerceIn(0, segs - 1)
-            val x0 = left + i * (segW + gap)
+            val x0 = left + peakIndex() * (segW + gap)
             val ext = height * 0.12f
             paint.color = p.ink
             cv.drawRoundRect(x0, top - ext, x0 + segW, top + height + ext, r, r, paint)
+        }
+    }
+
+    private fun drawSegmentsV(cv: Canvas, left: Float, top: Float, width: Float, height: Float) {
+        val gap = max(2f, height / segs * 0.1f)
+        val segH = (height - gap * (segs - 1)) / segs
+        val r = min(segH / 2f, width * 0.15f)
+        paint.style = Paint.Style.FILL
+        for (i in 0 until segs) {
+            val mid = -60f + i * step + step / 2f
+            val y1 = top + height - (i + 1) * segH - i * gap
+            paint.color = withAlpha(zone(mid), if (rms >= mid) 255 else 46)
+            cv.drawRoundRect(left, y1, left + width, y1 + segH, r, r, paint)
+        }
+        if (peak > -59f) {
+            val i = peakIndex()
+            val y1 = top + height - (i + 1) * segH - i * gap
+            val ext = width * 0.12f
+            paint.color = p.ink
+            cv.drawRoundRect(left - ext, y1, left + width + ext, y1 + segH, r, r, paint)
         }
     }
 
@@ -234,70 +275,91 @@ class MiniView(c: Context, private val p: Palette) : View(c) {
         val bg = if (alarm) {
             val t = if (!flashEnabled) 0.42f else if (flashPhase) 0.58f else 0.14f
             mix(p.bad, p.card, t)
-        } else mix(color, p.card, 0.14f)
+        } else mix(color, p.card, 0.16f)
         cv.drawColor(bg)
+        val accent = if (alarm) p.ink else color
+        if (w >= h) landscape(cv, w, h, accent) else portrait(cv, w, h, accent)
+    }
 
-        val numColor = if (alarm) p.bad else p.ink
-        val slim = w >= 1.8f * h
-        paint.style = Paint.Style.FILL
+    // ---- celular em pé: tudo centralizado, medidor horizontal embaixo ----
+    private fun portrait(cv: Canvas, w: Float, h: Float, accent: Int) {
+        val pad = w * 0.07f
+        val cx = w / 2f
 
-        if (slim) {
-            val pad = h * 0.14f
-            val ts = min(h * 0.50f, w * 0.15f)
-            paint.typeface = light
-            paint.textSize = ts
-            paint.textAlign = Paint.Align.LEFT
-            paint.color = numColor
-            val reserve = paint.measureText("−60,0")
-            cv.drawText(numberText, pad, h / 2f + ts * 0.35f, paint)
+        val stSize = fitSize(statusText, medium, w - 2f * dp(64f), min(w * 0.085f, h * 0.05f))
+        drawLabel(cv, statusText, cx, h * 0.09f, stSize, accent, medium, Paint.Align.CENTER)
 
-            var rightEdge = w - pad
-            val adj = adjText
-            if (adj != null) {
-                paint.typeface = bold
-                paint.textSize = min(h * 0.32f, w * 0.09f)
-                paint.textAlign = Paint.Align.RIGHT
-                paint.color = if (alarm) p.ink else color
-                val aw = paint.measureText("+12 dB")
-                cv.drawText(adj, rightEdge, h / 2f + paint.textSize * 0.35f, paint)
-                rightEdge -= aw + pad
+        val numSize = fitSize("−60,0", medium, w * 0.9f, h * 0.24f)
+        val numBase = h * 0.30f + numSize * 0.36f
+        drawLabel(cv, numberText, cx, numBase, numSize, p.ink, medium, Paint.Align.CENTER)
+        drawLabel(cv, "dBFS · nível médio (RMS)", cx, numBase + w * 0.07f, w * 0.042f, p.muted, regular, Paint.Align.CENTER)
+
+        val adj = adjText
+        if (adj != null) {
+            val aSize = fitSize("+12 dB", bold, w * 0.7f, h * 0.11f)
+            val aBase = h * 0.55f + aSize
+            drawLabel(cv, adj, cx, aBase, aSize, accent, bold, Paint.Align.CENTER)
+            drawLabel(cv, adjLabel, cx, aBase + w * 0.07f, w * 0.05f, p.muted, regular, Paint.Align.CENTER)
+        }
+
+        val mh = max(dp(56f), h * 0.11f)
+        val labelSize = w * 0.035f
+        val mTop = h - pad - labelSize * 2f - mh
+        drawSegmentsH(cv, pad, mTop, w - 2f * pad, mh)
+        var d = -60
+        while (d <= 0) {
+            val x = pad + ((d + 60f) / 60f) * (w - 2f * pad)
+            val label = if (d == 0) "0" else d.toString().replace('-', '−')
+            val al = when (d) {
+                -60 -> Paint.Align.LEFT
+                0 -> Paint.Align.RIGHT
+                else -> Paint.Align.CENTER
             }
-            val left = pad + reserve + pad
-            val mw = rightEdge - left
-            if (mw > 20f) drawSegments(cv, left, h * 0.29f, mw, h * 0.42f)
-        } else {
-            val pad = w * 0.06f
-            val ts = min(h * 0.30f, w * 0.22f)
-            paint.typeface = light
-            paint.textSize = ts
-            paint.textAlign = Paint.Align.LEFT
-            paint.color = numColor
-            val baseline = pad + ts * 0.85f
-            cv.drawText(numberText, pad, baseline, paint)
-            val nw = paint.measureText(numberText)
+            drawLabel(cv, label, x, mTop + mh + labelSize * 1.6f, labelSize, p.muted, regular, al)
+            d += 10
+        }
+    }
 
-            paint.typeface = medium
-            paint.textSize = ts * 0.26f
-            paint.color = p.muted
-            cv.drawText("dBFS", pad + nw + pad * 0.3f, baseline, paint)
+    // ---- celular deitado: número à esquerda, ajuste no meio, medidor vertical à direita ----
+    private fun landscape(cv: Canvas, w: Float, h: Float, accent: Int) {
+        val pad = h * 0.08f
+        val leftW = w * 0.60f
 
-            val adj = adjText
-            if (adj != null) {
-                paint.typeface = bold
-                paint.textSize = ts * 0.42f
-                paint.textAlign = Paint.Align.RIGHT
-                paint.color = if (alarm) p.ink else color
-                cv.drawText(adj, w - pad, baseline, paint)
-            }
+        val stSize = fitSize(statusText, medium, leftW - pad, h * 0.09f)
+        drawLabel(cv, statusText, pad, pad + stSize, stSize, accent, medium, Paint.Align.LEFT)
 
-            paint.typeface = medium
-            paint.textSize = ts * 0.30f
-            paint.textAlign = Paint.Align.LEFT
-            paint.color = if (alarm) p.ink else color
-            cv.drawText(statusText, pad, baseline + ts * 0.50f, paint)
+        val numSize = fitSize("−60,0", medium, leftW - pad, h * 0.46f)
+        val numBase = h * 0.56f
+        drawLabel(cv, numberText, pad, numBase, numSize, p.ink, medium, Paint.Align.LEFT)
+        drawLabel(cv, "dBFS · nível médio (RMS)", pad, numBase + h * 0.075f, h * 0.05f, p.muted, regular, Paint.Align.LEFT)
 
-            val mh = h * 0.18f
-            drawSegments(cv, pad, h - pad - mh, w - 2f * pad, mh)
+        // medidor vertical na direita
+        val barW = min(w * 0.08f, h * 0.2f)
+        val right = w - pad
+        val barLeft = right - barW
+        val top = max(pad, dp(76f))
+        val bottom = h - pad
+        drawSegmentsV(cv, barLeft, top, barW, bottom - top)
+        val labelSize = h * 0.038f
+        var d = -60
+        while (d <= 0) {
+            val y = bottom - ((d + 60f) / 60f) * (bottom - top)
+            val label = if (d == 0) "0" else d.toString().replace('-', '−')
+            drawLabel(cv, label, barLeft - h * 0.03f, y + labelSize * 0.35f, labelSize, p.muted, regular, Paint.Align.RIGHT)
+            d += 10
+        }
+
+        // ajuste sugerido no espaço do meio
+        val adj = adjText
+        if (adj != null) {
+            val midLeft = leftW + pad * 0.5f
+            val midRight = barLeft - w * 0.07f
+            val midW = max(dp(80f), midRight - midLeft)
+            val cx = midLeft + midW / 2f
+            val aSize = fitSize("+12 dB", bold, midW, h * 0.20f)
+            drawLabel(cv, adj, cx, h * 0.52f, aSize, accent, bold, Paint.Align.CENTER)
+            val lSize = min(h * 0.05f, fitSize(adjLabel, regular, midW, h * 0.05f))
+            drawLabel(cv, adjLabel, cx, h * 0.52f + lSize * 1.8f, lSize, p.muted, regular, Paint.Align.CENTER)
         }
     }
 }
@@ -467,7 +529,8 @@ class MainActivity : Activity() {
     private val prefs: SharedPreferences by lazy { getSharedPreferences("medidor", Context.MODE_PRIVATE) }
 
     private lateinit var fullUi: LinearLayout
-    private lateinit var mini: MiniView
+    private lateinit var panel: PanelView
+    private lateinit var btnClose: TextView
     private lateinit var heroCard: LinearLayout
     private lateinit var tvRms: TextView
     private lateinit var tvStatus: TextView
@@ -512,7 +575,6 @@ class MainActivity : Activity() {
     private val taus = doubleArrayOf(125.0, 300.0, 1000.0)
     private var calDb = 0f
     private var flashEnabled = true
-    private var slimPip = false
 
     // medições
     private var msS0 = 0.0
@@ -528,11 +590,11 @@ class MainActivity : Activity() {
     private var lastClipT = -100000L
     private var silent = false
 
-    // alerta de estouro e mini-janela
+    // alerta de estouro e tela cheia
     private var alarmActive = false
     private var flashPhase = false
-    private var inPip = false
-    private var pipRequested = false
+    private var panelMode = false
+    private var normalUiFlags = 0
 
     private val flashRunnable = object : Runnable {
         override fun run() {
@@ -565,15 +627,15 @@ class MainActivity : Activity() {
         speedIdx = prefs.getInt("speed", 1).coerceIn(0, 2)
         calDb = prefs.getFloat("cal", 0f)
         flashEnabled = prefs.getBoolean("flash", true)
-        slimPip = prefs.getBoolean("slimPip", false)
 
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         window.statusBarColor = pal.bg
         window.navigationBarColor = pal.card
         if (!night) {
-            window.decorView.systemUiVisibility =
+            normalUiFlags =
                 View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR or View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR
         }
+        window.decorView.systemUiVisibility = normalUiFlags
 
         buildUi()
         audioManager.registerAudioDeviceCallback(deviceCallback, main)
@@ -583,6 +645,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        if (panelMode) setImmersive(true)
         refreshDevices()
         deadRetries = 0
         if (waitingPermission) return
@@ -591,8 +654,6 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
-        // na mini-janela a tela fica "pausada", mas visível: a medição continua
-        if (pipRequested || inPip || isInPictureInPictureMode) return
         stopCapture()
         updateUi()
     }
@@ -613,13 +674,13 @@ class MainActivity : Activity() {
         stopCapture()
     }
 
-    override fun onPictureInPictureModeChanged(isInPictureInPictureMode: Boolean, newConfig: Configuration) {
-        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
-        inPip = isInPictureInPictureMode
-        pipRequested = false
-        fullUi.visibility = if (inPip) View.GONE else View.VISIBLE
-        mini.visibility = if (inPip) View.VISIBLE else View.GONE
-        mini.invalidate()
+    override fun onBackPressed() {
+        if (panelMode) exitPanel() else super.onBackPressed()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && panelMode) setImmersive(true)
     }
 
     override fun onRequestPermissionsResult(code: Int, perms: Array<out String>, results: IntArray) {
@@ -634,24 +695,42 @@ class MainActivity : Activity() {
         }
     }
 
-    // ------------------------------------------------------------ mini-janela
-    private fun enterMini() {
-        if (!packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)) {
-            showBanner(BANNER_ERROR, "Este aparelho não oferece mini-janela (imagem em imagem).")
-            return
+    // ------------------------------------------------------------ tela cheia
+    private fun setImmersive(on: Boolean) {
+        window.decorView.systemUiVisibility = if (on) {
+            View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                View.SYSTEM_UI_FLAG_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN or
+                View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION
+        } else normalUiFlags
+    }
+
+    private fun enterPanel() {
+        panelMode = true
+        fullUi.visibility = View.GONE
+        panel.visibility = View.VISIBLE
+        btnClose.visibility = View.VISIBLE
+        // permite girar a tela mesmo com a rotação automática desligada no Android
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_FULL_SENSOR
+        setImmersive(true)
+        if (worker == null && !waitingPermission) {
+            userPaused = false
+            deadRetries = 0
+            tryStart()
         }
-        try {
-            val ratio = if (slimPip) Rational(239, 100) else Rational(4, 3)
-            pipRequested = true
-            val ok = enterPictureInPictureMode(PictureInPictureParams.Builder().setAspectRatio(ratio).build())
-            if (!ok) {
-                pipRequested = false
-                showBanner(BANNER_ERROR, "Não foi possível abrir a mini-janela. Verifique se “Imagem em imagem” está permitida para este app, nas configurações do Android.")
-            }
-        } catch (e: Exception) {
-            pipRequested = false
-            showBanner(BANNER_ERROR, "Não foi possível abrir a mini-janela. Verifique se “Imagem em imagem” está permitida para este app, nas configurações do Android.")
-        }
+        panel.invalidate()
+        Toast.makeText(this, "Toque no ✕ ou use Voltar para sair", Toast.LENGTH_SHORT).show()
+    }
+
+    private fun exitPanel() {
+        panelMode = false
+        panel.visibility = View.GONE
+        btnClose.visibility = View.GONE
+        fullUi.visibility = View.VISIBLE
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        setImmersive(false)
     }
 
     // ------------------------------------------------------------ permissão
@@ -1029,11 +1108,11 @@ class MainActivity : Activity() {
             cornerRadius = dp(24).toFloat()
             setStroke(dp(1), stroke)
         }
-        mini.alarm = alarmActive
-        mini.flashPhase = flashPhase
-        mini.flashEnabled = flashEnabled
-        mini.color = heroColor
-        mini.invalidate()
+        panel.alarm = alarmActive
+        panel.flashPhase = flashPhase
+        panel.flashEnabled = flashEnabled
+        panel.color = heroColor
+        panel.invalidate()
     }
 
     private fun setAlarm(active: Boolean) {
@@ -1063,9 +1142,10 @@ class MainActivity : Activity() {
             applyHeroBackground()
         }
         setAlarm(running && s.color == pal.bad)
-        mini.statusText = s.title
-        mini.adjText = s.adj
-        mini.color = s.color
+        panel.statusText = s.title
+        panel.adjText = s.adj
+        panel.adjLabel = s.adjLabel ?: ""
+        panel.color = s.color
     }
 
     private fun render(now: Long) {
@@ -1078,10 +1158,10 @@ class MainActivity : Activity() {
         meter.peak = peakHold
         meter.invalidate()
         applyStatus(computeStatus(now), true)
-        mini.numberText = fmt(rmsDisp)
-        mini.rms = rmsDisp
-        mini.peak = peakHold
-        mini.invalidate()
+        panel.numberText = fmt(rmsDisp)
+        panel.rms = rmsDisp
+        panel.peak = peakHold
+        panel.invalidate()
     }
 
     private fun resetPeaks() {
@@ -1139,10 +1219,10 @@ class MainActivity : Activity() {
             meter.rms = -120f
             meter.peak = -120f
             meter.invalidate()
-            mini.numberText = "--"
-            mini.rms = -120f
-            mini.peak = -120f
-            mini.invalidate()
+            panel.numberText = "--"
+            panel.rms = -120f
+            panel.peak = -120f
+            panel.invalidate()
         }
         updateChip()
     }
@@ -1502,10 +1582,6 @@ class MainActivity : Activity() {
             if (alarmActive && it) main.postDelayed(flashRunnable, 300)
             applyHeroBackground()
         }, lp(MATCH, WRAP, 10))
-        cardSet.addView(switchRow("Mini-janela em barra fina", slimPip) {
-            slimPip = it
-            prefs.edit().putBoolean("slimPip", it).apply()
-        }, lp(MATCH, WRAP, 0))
         col.addView(cardSet, lp(MATCH, WRAP, 12))
 
         // ajuda: como ligar e usar
@@ -1532,7 +1608,7 @@ class MainActivity : Activity() {
             "Mande som por um canal só, com o PAN no centro, e suba o GAIN aos poucos até a barra chegar à zona verde."),
             lp(MATCH, WRAP, 10))
         helpBody.addView(stepRow(4,
-            "Siga o ajuste sugerido: o número grande mostra quantos dB subir ou descer. Use a Mini-janela para manter o medidor à vista."),
+            "Siga o ajuste sugerido: o número grande mostra quantos dB subir ou descer. Use a Tela cheia para ver o nível de longe, na vertical ou na horizontal."),
             lp(MATCH, WRAP, 10))
         helpBody.addView(label(
             "Nunca ligue a saída PHONES nem entradas com +48 V ligado ao celular. Se a barra encostar no máximo com tudo baixo, o cabo não atenua o suficiente: pare e use uma interface USB.",
@@ -1570,24 +1646,38 @@ class MainActivity : Activity() {
                 }
             }
         }
-        val btnMini = IconButton(this, pal, false).apply {
-            set(R.drawable.ic_pip, "Mini")
-            setOnClickListener { enterMini() }
+        val btnPanel = IconButton(this, pal, false).apply {
+            set(R.drawable.ic_fullscreen, "Tela cheia")
+            setOnClickListener { enterPanel() }
         }
         val btnReset = IconButton(this, pal, false).apply {
             set(R.drawable.ic_reset, "Zerar")
             setOnClickListener { resetPeaks() }
         }
-        bar.addView(btnToggle, lp(0, dp(56), 0, 2f))
-        bar.addView(btnMini, lp(0, dp(56), 0, 1.3f).apply { leftMargin = dp(8) })
-        bar.addView(btnReset, lp(0, dp(56), 0, 1.3f).apply { leftMargin = dp(8) })
+        bar.addView(btnToggle, lp(0, dp(56), 0, 1.7f))
+        bar.addView(btnPanel, lp(0, dp(56), 0, 1.7f).apply { leftMargin = dp(8) })
+        bar.addView(btnReset, lp(0, dp(56), 0, 1.1f).apply { leftMargin = dp(8) })
 
         fullUi.addView(scroll, LinearLayout.LayoutParams(MATCH, 0, 1f))
         fullUi.addView(bar, LinearLayout.LayoutParams(MATCH, WRAP))
 
-        mini = MiniView(this, pal).apply { visibility = View.GONE }
+        panel = PanelView(this, pal).apply { visibility = View.GONE }
+        btnClose = TextView(this).apply {
+            text = "✕"
+            textSize = 20f
+            setTextColor(pal.ink)
+            gravity = Gravity.CENTER
+            background = rounded(withAlpha(pal.ink, 40), 22)
+            contentDescription = "Sair da tela cheia"
+            isClickable = true
+            visibility = View.GONE
+            setOnClickListener { exitPanel() }
+        }
         root.addView(fullUi, FrameLayout.LayoutParams(MATCH, MATCH))
-        root.addView(mini, FrameLayout.LayoutParams(MATCH, MATCH))
+        root.addView(panel, FrameLayout.LayoutParams(MATCH, MATCH))
+        root.addView(btnClose, FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP or Gravity.END).apply {
+            setMargins(0, dp(12), dp(12), 0)
+        })
         setContentView(root)
 
         heroColor = pal.muted
