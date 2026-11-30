@@ -87,7 +87,7 @@ fun mix(a: Int, b: Int, t: Float): Int {
 private fun fmt(v: Float): String =
     if (v <= -119f) "--" else String.format("%.1f", v).replace('-', '−')
 
-class Status(val title: String, val tip: String, val color: Int, val adj: String?, val adjLabel: String?)
+class Status(val title: String, val tip: String, val color: Int, val adj: String?, val adjLabel: String?, val kind: Int = 0)
 
 class Opened(val rec: AudioRecord, val label: String, val channels: Int)
 
@@ -180,14 +180,15 @@ class MeterView(c: Context, private val p: Palette) : View(c) {
 }
 
 // ---------------------------------------------------------------------------
-// Painel em tela cheia: número gigante, ajuste sugerido e medidor,
-// organizados para o retrato (vertical) e para a paisagem (horizontal).
+// Painel em tela cheia: a barra colorida e a instrução (aumentar, reduzir ou
+// manter o ganho) ocupam a tela; o número em dBFS fica como detalhe.
 // ---------------------------------------------------------------------------
 class PanelView(c: Context, private val p: Palette) : View(c) {
     var numberText = "--"
     var adjText: String? = null
     var adjLabel = ""
     var statusText = ""
+    var kind = 0 // 0 neutro, 1 aumentar, 2 reduzir, 3 ok, 4 estouro
     var color = p.muted
     var alarm = false
     var flashPhase = false
@@ -196,19 +197,26 @@ class PanelView(c: Context, private val p: Palette) : View(c) {
     var peak = -120f
 
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+    private val path = Path()
     private val medium = Typeface.create("sans-serif-medium", Typeface.NORMAL)
     private val regular = Typeface.create("sans-serif", Typeface.NORMAL)
     private val bold = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
     private val segs = 40
     private val step = 60f / segs
 
-    private fun dp(v: Float) = v * resources.displayMetrics.density
-
     private fun zone(d: Float): Int = when {
         d < -18f -> p.low
         d < -6f -> p.ok
         d < -2f -> p.warn
         else -> p.bad
+    }
+
+    private fun message(): String = when (kind) {
+        1 -> "AUMENTE O GANHO"
+        2 -> "REDUZA O GANHO"
+        3 -> "NÍVEL OK"
+        4 -> "ESTOUROU! REDUZA"
+        else -> statusText.uppercase()
     }
 
     /** Maior tamanho de texto (até [maxSize]) em que [s] cabe em [maxWidth]. */
@@ -228,12 +236,58 @@ class PanelView(c: Context, private val p: Palette) : View(c) {
         cv.drawText(s, x, y, paint)
     }
 
-    private fun peakIndex(): Int = ((peak + 60f) / step).toInt().coerceIn(0, segs - 1)
+    private fun drawArrow(cv: Canvas, cx: Float, cy: Float, s: Float, up: Boolean, col: Int) {
+        val half = s / 2f
+        val stem = s * 0.18f
+        val dir = if (up) -1f else 1f
+        path.reset()
+        path.moveTo(cx, cy + dir * half)
+        path.lineTo(cx + half, cy)
+        path.lineTo(cx + stem, cy)
+        path.lineTo(cx + stem, cy - dir * half)
+        path.lineTo(cx - stem, cy - dir * half)
+        path.lineTo(cx - stem, cy)
+        path.lineTo(cx - half, cy)
+        path.close()
+        paint.style = Paint.Style.FILL
+        paint.color = col
+        cv.drawPath(path, paint)
+    }
 
-    private fun drawSegmentsH(cv: Canvas, left: Float, top: Float, width: Float, height: Float) {
+    private fun drawIcon(cv: Canvas, cx: Float, cy: Float, s: Float, col: Int) {
+        when (kind) {
+            1 -> drawArrow(cv, cx, cy, s, true, col)
+            2 -> drawArrow(cv, cx, cy, s, false, col)
+            3 -> {
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = s * 0.16f
+                paint.strokeCap = Paint.Cap.ROUND
+                paint.strokeJoin = Paint.Join.ROUND
+                paint.color = col
+                path.reset()
+                path.moveTo(cx - s * 0.42f, cy + s * 0.02f)
+                path.lineTo(cx - s * 0.12f, cy + s * 0.32f)
+                path.lineTo(cx + s * 0.44f, cy - s * 0.30f)
+                cv.drawPath(path, paint)
+                paint.strokeCap = Paint.Cap.BUTT
+            }
+            4 -> {
+                paint.style = Paint.Style.STROKE
+                paint.strokeWidth = s * 0.16f
+                paint.strokeCap = Paint.Cap.ROUND
+                paint.color = col
+                cv.drawLine(cx - s * 0.32f, cy - s * 0.32f, cx + s * 0.32f, cy + s * 0.32f, paint)
+                cv.drawLine(cx - s * 0.32f, cy + s * 0.32f, cx + s * 0.32f, cy - s * 0.32f, paint)
+                paint.strokeCap = Paint.Cap.BUTT
+            }
+            else -> {}
+        }
+    }
+
+    private fun drawBar(cv: Canvas, left: Float, top: Float, width: Float, height: Float) {
         val gap = max(2f, width / segs * 0.1f)
         val segW = (width - gap * (segs - 1)) / segs
-        val r = min(segW / 2f, height * 0.15f)
+        val r = min(segW / 2f, height * 0.12f)
         paint.style = Paint.Style.FILL
         for (i in 0 until segs) {
             val mid = -60f + i * step + step / 2f
@@ -242,30 +296,41 @@ class PanelView(c: Context, private val p: Palette) : View(c) {
             cv.drawRoundRect(x0, top, x0 + segW, top + height, r, r, paint)
         }
         if (peak > -59f) {
-            val x0 = left + peakIndex() * (segW + gap)
-            val ext = height * 0.12f
+            val i = ((peak + 60f) / step).toInt().coerceIn(0, segs - 1)
+            val x0 = left + i * (segW + gap)
+            val ext = height * 0.10f
             paint.color = p.ink
-            cv.drawRoundRect(x0, top - ext, x0 + segW, top + height + ext, r, r, paint)
+            cv.drawRoundRect(x0 - gap, top - ext, x0 + segW + gap, top + height + ext, r, r, paint)
         }
     }
 
-    private fun drawSegmentsV(cv: Canvas, left: Float, top: Float, width: Float, height: Float) {
-        val gap = max(2f, height / segs * 0.1f)
-        val segH = (height - gap * (segs - 1)) / segs
-        val r = min(segH / 2f, width * 0.15f)
-        paint.style = Paint.Style.FILL
-        for (i in 0 until segs) {
-            val mid = -60f + i * step + step / 2f
-            val y1 = top + height - (i + 1) * segH - i * gap
-            paint.color = withAlpha(zone(mid), if (rms >= mid) 255 else 46)
-            cv.drawRoundRect(left, y1, left + width, y1 + segH, r, r, paint)
-        }
-        if (peak > -59f) {
-            val i = peakIndex()
-            val y1 = top + height - (i + 1) * segH - i * gap
-            val ext = width * 0.12f
-            paint.color = p.ink
-            cv.drawRoundRect(left - ext, y1, left + width + ext, y1 + segH, r, r, paint)
+    /** Colchete "IDEAL" sobre a faixa de −18 a −6 dBFS. */
+    private fun drawIdeal(cv: Canvas, left: Float, width: Float, y: Float, labelSize: Float) {
+        val x1 = left + ((-18f + 60f) / 60f) * width
+        val x2 = left + ((-6f + 60f) / 60f) * width
+        val t = max(3f, labelSize * 0.12f)
+        paint.style = Paint.Style.STROKE
+        paint.strokeWidth = t
+        paint.strokeCap = Paint.Cap.BUTT
+        paint.color = p.ok
+        cv.drawLine(x1, y, x2, y, paint)
+        cv.drawLine(x1, y, x1, y + t * 3f, paint)
+        cv.drawLine(x2, y, x2, y + t * 3f, paint)
+        drawLabel(cv, "IDEAL", (x1 + x2) / 2f, y - t * 2f, labelSize, p.ok, bold, Paint.Align.CENTER)
+    }
+
+    private fun drawScale(cv: Canvas, left: Float, width: Float, baseline: Float, size: Float) {
+        var d = -60
+        while (d <= 0) {
+            val x = left + ((d + 60f) / 60f) * width
+            val label = if (d == 0) "0" else d.toString().replace('-', '−')
+            val al = when (d) {
+                -60 -> Paint.Align.LEFT
+                0 -> Paint.Align.RIGHT
+                else -> Paint.Align.CENTER
+            }
+            drawLabel(cv, label, x, baseline, size, p.muted, regular, al)
+            d += 10
         }
     }
 
@@ -281,86 +346,63 @@ class PanelView(c: Context, private val p: Palette) : View(c) {
         if (w >= h) landscape(cv, w, h, accent) else portrait(cv, w, h, accent)
     }
 
-    // ---- celular em pé: tudo centralizado, medidor horizontal embaixo ----
+    // ---- celular em pé: instrução em cima, barra grande embaixo ----
     private fun portrait(cv: Canvas, w: Float, h: Float, accent: Int) {
-        val pad = w * 0.07f
+        val pad = w * 0.06f
         val cx = w / 2f
 
-        val stSize = fitSize(statusText, medium, w - 2f * dp(64f), min(w * 0.085f, h * 0.05f))
-        drawLabel(cv, statusText, cx, h * 0.09f, stSize, accent, medium, Paint.Align.CENTER)
+        drawLabel(cv, "$numberText dBFS", cx, h * 0.055f, w * 0.055f, p.muted, medium, Paint.Align.CENTER)
 
-        val numSize = fitSize("−60,0", medium, w * 0.9f, h * 0.24f)
-        val numBase = h * 0.30f + numSize * 0.36f
-        drawLabel(cv, numberText, cx, numBase, numSize, p.ink, medium, Paint.Align.CENTER)
-        drawLabel(cv, "dBFS · nível médio (RMS)", cx, numBase + w * 0.07f, w * 0.042f, p.muted, regular, Paint.Align.CENTER)
+        drawIcon(cv, cx, h * 0.165f, min(w * 0.34f, h * 0.14f), accent)
+
+        val msg = message()
+        val ms = fitSize(msg, bold, w * 0.92f, h * 0.055f)
+        drawLabel(cv, msg, cx, h * 0.305f, ms, accent, bold, Paint.Align.CENTER)
 
         val adj = adjText
-        if (adj != null) {
-            val aSize = fitSize("+12 dB", bold, w * 0.7f, h * 0.11f)
-            val aBase = h * 0.55f + aSize
-            drawLabel(cv, adj, cx, aBase, aSize, accent, bold, Paint.Align.CENTER)
-            drawLabel(cv, adjLabel, cx, aBase + w * 0.07f, w * 0.05f, p.muted, regular, Paint.Align.CENTER)
+        if (adj != null && kind != 3) {
+            val aSize = fitSize("+12 dB", bold, w * 0.75f, h * 0.10f)
+            drawLabel(cv, adj, cx, h * 0.43f, aSize, accent, bold, Paint.Align.CENTER)
         }
 
-        val mh = max(dp(56f), h * 0.11f)
-        val labelSize = w * 0.035f
-        val mTop = h - pad - labelSize * 2f - mh
-        drawSegmentsH(cv, pad, mTop, w - 2f * pad, mh)
-        var d = -60
-        while (d <= 0) {
-            val x = pad + ((d + 60f) / 60f) * (w - 2f * pad)
-            val label = if (d == 0) "0" else d.toString().replace('-', '−')
-            val al = when (d) {
-                -60 -> Paint.Align.LEFT
-                0 -> Paint.Align.RIGHT
-                else -> Paint.Align.CENTER
-            }
-            drawLabel(cv, label, x, mTop + mh + labelSize * 1.6f, labelSize, p.muted, regular, al)
-            d += 10
-        }
+        val left = pad
+        val bw = w - 2f * pad
+        val top = h * 0.585f
+        val mh = h * 0.23f
+        val labelSize = w * 0.04f
+        drawBar(cv, left, top, bw, mh)
+        drawIdeal(cv, left, bw, top - h * 0.014f, labelSize)
+        drawScale(cv, left, bw, top + mh + labelSize * 1.6f, labelSize)
+        drawLabel(cv, "Pico ideal: −18 a −6 dBFS", cx, h * 0.93f, w * 0.04f, p.muted, regular, Paint.Align.CENTER)
     }
 
-    // ---- celular deitado: número à esquerda, ajuste no meio, medidor vertical à direita ----
+    // ---- celular deitado: instrução em cima, barra enorme ocupando a largura ----
     private fun landscape(cv: Canvas, w: Float, h: Float, accent: Int) {
-        val pad = h * 0.08f
-        val leftW = w * 0.60f
+        val pad = h * 0.07f
 
-        val stSize = fitSize(statusText, medium, leftW - pad, h * 0.09f)
-        drawLabel(cv, statusText, pad, pad + stSize, stSize, accent, medium, Paint.Align.LEFT)
+        drawLabel(cv, "$numberText dBFS", pad, pad + h * 0.06f, h * 0.07f, p.muted, medium, Paint.Align.LEFT)
 
-        val numSize = fitSize("−60,0", medium, leftW - pad, h * 0.46f)
-        val numBase = h * 0.56f
-        drawLabel(cv, numberText, pad, numBase, numSize, p.ink, medium, Paint.Align.LEFT)
-        drawLabel(cv, "dBFS · nível médio (RMS)", pad, numBase + h * 0.075f, h * 0.05f, p.muted, regular, Paint.Align.LEFT)
+        drawIcon(cv, w * 0.17f, h * 0.36f, min(h * 0.36f, w * 0.14f), accent)
 
-        // medidor vertical na direita
-        val barW = min(w * 0.08f, h * 0.2f)
-        val right = w - pad
-        val barLeft = right - barW
-        val top = max(pad, dp(76f))
-        val bottom = h - pad
-        drawSegmentsV(cv, barLeft, top, barW, bottom - top)
-        val labelSize = h * 0.038f
-        var d = -60
-        while (d <= 0) {
-            val y = bottom - ((d + 60f) / 60f) * (bottom - top)
-            val label = if (d == 0) "0" else d.toString().replace('-', '−')
-            drawLabel(cv, label, barLeft - h * 0.03f, y + labelSize * 0.35f, labelSize, p.muted, regular, Paint.Align.RIGHT)
-            d += 10
-        }
+        val textX = w * 0.32f
+        val msg = message()
+        val ms = fitSize(msg, bold, w * 0.62f, h * 0.15f)
+        drawLabel(cv, msg, textX, h * 0.30f, ms, accent, bold, Paint.Align.LEFT)
 
-        // ajuste sugerido no espaço do meio
         val adj = adjText
-        if (adj != null) {
-            val midLeft = leftW + pad * 0.5f
-            val midRight = barLeft - w * 0.07f
-            val midW = max(dp(80f), midRight - midLeft)
-            val cx = midLeft + midW / 2f
-            val aSize = fitSize("+12 dB", bold, midW, h * 0.20f)
-            drawLabel(cv, adj, cx, h * 0.52f, aSize, accent, bold, Paint.Align.CENTER)
-            val lSize = min(h * 0.05f, fitSize(adjLabel, regular, midW, h * 0.05f))
-            drawLabel(cv, adjLabel, cx, h * 0.52f + lSize * 1.8f, lSize, p.muted, regular, Paint.Align.CENTER)
+        if (adj != null && kind != 3) {
+            val aSize = fitSize("+12 dB", bold, w * 0.45f, h * 0.20f)
+            drawLabel(cv, adj, textX, h * 0.52f, aSize, accent, bold, Paint.Align.LEFT)
         }
+
+        val left = pad
+        val bw = w - 2f * pad
+        val top = h * 0.66f
+        val mh = h * 0.22f
+        val labelSize = h * 0.045f
+        drawBar(cv, left, top, bw, mh)
+        drawIdeal(cv, left, bw, top - h * 0.03f, labelSize)
+        drawScale(cv, left, bw, top + mh + labelSize * 1.5f, labelSize)
     }
 }
 
@@ -1066,7 +1108,7 @@ class MainActivity : Activity() {
         val recent = history.recentPeak(60) // últimos 3 s
         if (now - lastClipT < 3000) {
             return Status("Clipping: o sinal estourou",
-                "Reduza o ganho ou o volume de entrada em pelo menos 6 dB.", pal.bad, "−6 dB", "reduza o ganho")
+                "Reduza o ganho ou o volume de entrada em pelo menos 6 dB.", pal.bad, "−6 dB", "reduza o ganho", 4)
         }
         if (recent < -55f) {
             return Status("Sem sinal", "Fale ou toque o som que você quer medir.", pal.muted, null, null)
@@ -1075,11 +1117,11 @@ class MainActivity : Activity() {
         return when {
             recent > -6f -> Status("Alto demais",
                 "Reduza cerca de ${abs(diff)} dB para ter margem contra distorção.",
-                pal.warn, "−${abs(diff)} dB", "reduza o ganho")
-            recent >= -18f -> Status("Nível bom", "Mantenha o ajuste atual.", pal.ok, "OK", "mantenha como está")
+                pal.warn, "−${abs(diff)} dB", "reduza o ganho", 2)
+            recent >= -18f -> Status("Nível bom", "Mantenha o ajuste atual.", pal.ok, "OK", "mantenha como está", 3)
             else -> Status("Baixo",
                 "Aumente cerca de $diff dB no ganho ou no volume de entrada.",
-                pal.low, "+$diff dB", "aumente o ganho")
+                pal.low, "+$diff dB", "aumente o ganho", 1)
         }
     }
 
@@ -1145,6 +1187,7 @@ class MainActivity : Activity() {
         panel.statusText = s.title
         panel.adjText = s.adj
         panel.adjLabel = s.adjLabel ?: ""
+        panel.kind = s.kind
         panel.color = s.color
     }
 
